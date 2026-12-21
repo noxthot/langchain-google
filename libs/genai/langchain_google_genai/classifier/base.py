@@ -14,7 +14,7 @@ from langchain_core.utils import secret_from_env
 from pydantic import ConfigDict, Field, SecretStr, model_validator
 from typing_extensions import override
 
-from langchain_google_genai._common import get_user_agent
+from langchain_google_genai._common import _will_use_vertexai, get_user_agent
 from langchain_google_genai.classifier._input import (
     _to_decision_input,
     _to_decision_questions,
@@ -39,7 +39,9 @@ class GoogleGenAIClassifier(BaseDecisionModel):
     API's `NoulAnswer` confidence, `max(noul, 1 - noul)`, is not kept because it can
     be computed from `noul`.
 
-    Requests always use the Gemini Developer API.
+    Requests go to the Gemini Developer API, or to Vertex AI when `vertexai` is set,
+    or when `credentials` or `project` is given, as with `ChatGoogleGenerativeAI`.
+    Vertex AI authenticates with `credentials`, or Application Default Credentials.
 
     Strings are sent as-is. Any other state, such as JSON objects, arrays, or LangChain
     messages, is sent as JSON text, with messages converted to role/content objects.
@@ -58,11 +60,21 @@ class GoogleGenAIClassifier(BaseDecisionModel):
         timeout: Request timeout in seconds.
         max_retries: Maximum number of request attempts. Uses the `google-genai` SDK
             default when `None`.
+        additional_headers: Extra HTTP headers sent with every request.
+        client_args: Extra arguments for the underlying HTTP clients, sync and async.
+        vertexai: Whether to use Vertex AI. When `None`, Vertex AI is used if
+            `GOOGLE_GENAI_USE_VERTEXAI` says so, or if `credentials` or `project` is
+            given.
+        project: Google Cloud project (Vertex AI only).
+        location: Google Cloud location (Vertex AI only).
+        credentials: `google.auth` credentials (Vertex AI only). Application Default
+            Credentials are used when omitted.
         client: Optional `google.genai.Client` used for requests. Other connection
             settings are ignored when it is supplied.
 
     Raises:
-        ValueError: If no API key is available and no `client` is supplied. Also
+        ValueError: If the Gemini Developer API is used and no API key is available
+            and no `client` is supplied. Also
             raised by `invoke` for a `Box` question, or for media blocks in question
             instructions or criteria.
         ModelRefusalError: From `invoke` when the API's content filters blocked the
@@ -158,10 +170,47 @@ class GoogleGenAIClassifier(BaseDecisionModel):
     Uses the `google-genai` SDK default when `None`. Set to `1` to disable retries.
     """
 
+    additional_headers: dict[str, str] | None = None
+    """Extra HTTP headers sent with every request.
+
+    They override the default `user-agent` header.
+    """
+
+    client_args: dict[str, Any] | None = None
+    """Extra arguments for the underlying HTTP clients, sync and async."""
+
+    vertexai: bool | None = None
+    """Whether to use Vertex AI.
+
+    If `None`, Vertex AI is used when `GOOGLE_GENAI_USE_VERTEXAI` is true, or when
+    `credentials` or `project` is given, as with `ChatGoogleGenerativeAI`.
+    """
+
+    project: str | None = None
+    """Google Cloud project (Vertex AI only).
+
+    If `None`, the `google-genai` SDK reads `GOOGLE_CLOUD_PROJECT`, then the project of
+    Application Default Credentials.
+    """
+
+    location: str | None = None
+    """Google Cloud location (Vertex AI only).
+
+    If `None`, the `google-genai` SDK reads `GOOGLE_CLOUD_LOCATION`.
+    """
+
+    credentials: Any = Field(default=None, exclude=True, repr=False)
+    """`google.auth.credentials.Credentials` for Vertex AI.
+
+    If `None`, Application Default Credentials are used.
+    """
+
     client: genai.Client | None = Field(default=None, exclude=True, repr=False)
     """Optional `google.genai.Client` used for requests.
 
-    When supplied, `api_key`, `base_url`, `timeout`, and `max_retries` are ignored.
+    When supplied, the other connection settings (`api_key`, `base_url`, `timeout`,
+    `max_retries`, `additional_headers`, `client_args`, `vertexai`, `project`,
+    `location`, `credentials`) are ignored.
     """
 
     model_config = ConfigDict(
@@ -172,9 +221,13 @@ class GoogleGenAIClassifier(BaseDecisionModel):
 
     @model_validator(mode="after")
     def _validate_environment(self) -> Self:
-        if self.client is None and (
-            self.google_api_key is None
-            or not self.google_api_key.get_secret_value().strip()
+        if (
+            self.client is None
+            and not self._use_vertexai
+            and (
+                self.google_api_key is None
+                or not self.google_api_key.get_secret_value().strip()
+            )
         ):
             msg = (
                 "Google API key is required. Pass `api_key` or set `GOOGLE_API_KEY` "
@@ -198,10 +251,30 @@ class GoogleGenAIClassifier(BaseDecisionModel):
     def lc_secrets(self) -> dict[str, str]:
         return {"google_api_key": "GOOGLE_API_KEY"}
 
+    @property
+    def _use_vertexai(self) -> bool:
+        if self.client is not None:
+            return bool(self.client.vertexai)
+        return _will_use_vertexai(
+            {
+                "vertexai": self.vertexai,
+                "credentials": self.credentials,
+                "project": self.project,
+            }
+        )
+
     @cached_property
     def _client(self) -> genai.Client:
         if self.client is not None:
             client = self.client
+        elif self._use_vertexai:
+            client = genai.Client(
+                credentials=self.credentials,
+                http_options=self._http_options,
+                location=self.location,
+                project=self.project,
+                vertexai=True,
+            )
         else:
             api_key = self.google_api_key.get_secret_value()  # type: ignore[union-attr]
             client = genai.Client(
@@ -216,13 +289,15 @@ class GoogleGenAIClassifier(BaseDecisionModel):
         _, user_agent = get_user_agent("GoogleGenAIClassifier")
         return types.HttpOptions(
             base_url=self.base_url,
-            headers={"user-agent": user_agent},
+            headers={"user-agent": user_agent, **(self.additional_headers or {})},
             timeout=int(self.timeout * 1000) if self.timeout is not None else None,
             retry_options=(
                 types.HttpRetryOptions(attempts=self.max_retries)
                 if self.max_retries is not None
                 else None
             ),
+            async_client_args=self.client_args,
+            client_args=self.client_args,
         )
 
     @property
@@ -255,13 +330,20 @@ class GoogleGenAIClassifier(BaseDecisionModel):
         return self._parse_response(response)
 
     def _payload(self, state: State, questions: dict[str, Question]) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "model": self.model,
             "input": _to_decision_input(state),
             "questions": _to_decision_questions(questions),
-            # google-genai defaults to `v1`, where the Decisions API is not served.
-            "api_version": "v1beta",
         }
+
+        if not self._use_vertexai:
+            # google-genai defaults the Gemini Developer API to `v1`, where the
+            # Decisions API is not served. On Vertex AI, its default (`v1beta1`)
+            # serves it, and a version given here would replace the
+            # `projects/P/locations/L` part of the path.
+            payload["api_version"] = "v1beta"
+
+        return payload
 
     def _parse_response(self, response: Any) -> ClassifierResponse:
         body = response.model_dump() if hasattr(response, "model_dump") else response
