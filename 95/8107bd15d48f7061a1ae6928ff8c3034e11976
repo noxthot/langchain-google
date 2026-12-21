@@ -1,0 +1,15 @@
+libs/genai/langchain_google_genai/classifier/base.py
+  h_034c816d64f538 17,42-44,63-71,76,173-207,211-213,224,226,229,254-264,270-277,292,299-300,333,339-346
+  h_034c816d64f538 77,225,227-228,230,265,347
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "958107bd15d48f7061a1ae6928ff8c3034e11976",
+  "prompts": {},
+  "humans": {
+    "h_034c816d64f538": {
+      "author": "Gregor Ehrensperger <g@ehrensperger.dev>"
+    }
+  }
+}
