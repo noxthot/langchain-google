@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from google import genai
+from google.auth.credentials import AnonymousCredentials
 from google.genai.types import PartMediaResolutionLevel
 from langchain_core.decisions import Box, Choice, Noul, Score
 from langchain_core.exceptions import ModelRefusalError
@@ -62,6 +63,7 @@ _QUESTIONS: dict[str, Noul | Choice | Score] = {
 
 def _classifier(response: dict[str, Any] | None = None) -> GoogleGenAIClassifier:
     client = MagicMock(spec=genai.Client)
+    client.vertexai = False
     client.decisions = MagicMock()
     client.decisions.create.return_value = response or _RESPONSE
     client.aio.decisions.create = AsyncMock(return_value=response or _RESPONSE)
@@ -261,6 +263,83 @@ def test_http_options() -> None:
     assert options.timeout == 2500
     assert options.retry_options is not None
     assert options.retry_options.attempts == 1
+
+
+_CREDENTIALS = AnonymousCredentials()  # type: ignore[no-untyped-call]
+
+
+def test_vertex_client_uses_its_own_api_version() -> None:
+    client = MagicMock(spec=genai.Client)
+    client.vertexai = True
+    client.decisions.create.return_value = _RESPONSE
+    classifier = GoogleGenAIClassifier(model=MODEL_NAME, client=client)
+
+    classifier.invoke({"state": "Help!", "questions": _QUESTIONS})
+
+    assert "api_version" not in client.decisions.create.call_args.kwargs
+
+
+def test_vertexai_needs_no_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    classifier = GoogleGenAIClassifier(
+        model=MODEL_NAME,
+        vertexai=True,
+        project="my-project",
+        location="eu",
+        credentials=_CREDENTIALS,
+        timeout=2.5,
+    )
+    client = classifier._client
+
+    assert client.vertexai
+    assert client._api_client.project == "my-project"
+    assert client._api_client.location == "eu"
+    assert client._api_client._http_options.timeout == 2500
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"project": "my-project"}, {"credentials": _CREDENTIALS}],
+)
+def test_project_or_credentials_imply_vertexai(
+    monkeypatch: pytest.MonkeyPatch, kwargs: dict[str, Any]
+) -> None:
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+
+    classifier = GoogleGenAIClassifier(model=MODEL_NAME, location="eu", **kwargs)
+
+    assert classifier._use_vertexai
+
+
+def test_vertexai_false_wins_over_project() -> None:
+    classifier = GoogleGenAIClassifier(
+        model=MODEL_NAME,
+        google_api_key=SecretStr("key"),
+        project="my-project",
+        vertexai=False,
+    )
+
+    assert not classifier._use_vertexai
+
+
+def test_additional_headers_and_client_args() -> None:
+    transport = object()
+    classifier = GoogleGenAIClassifier(
+        model=MODEL_NAME,
+        google_api_key=SecretStr("key"),
+        additional_headers={"X-Custom": "value", "user-agent": "mine"},
+        client_args={"transport": transport},
+    )
+
+    options = classifier._http_options
+
+    assert options.headers is not None
+    assert options.headers["X-Custom"] == "value"
+    assert options.headers["user-agent"] == "mine"
+    assert options.client_args == {"transport": transport}
+    assert options.async_client_args == {"transport": transport}
 
 
 def test_traced_config_sets_provider_metadata() -> None:
