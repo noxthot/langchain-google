@@ -1,0 +1,19 @@
+libs/genai/tests/unit_tests/test_classifier.py
+  s_d5ac18db039b39::t_b9f253c3ab46fb 11,66,268-344
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bd8fa3fafb1594ff09cc9bf1e7d36e77a05c67ab",
+  "prompts": {},
+  "sessions": {
+    "s_d5ac18db039b39": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e2feacf4-1fac-4529-9d3f-81ba656fc7d4",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "Gregor Ehrensperger <g@ehrensperger.dev>"
+    }
+  }
+}
